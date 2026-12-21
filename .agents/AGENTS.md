@@ -45,6 +45,7 @@ CHANGELOG.md                 # Release history (add an entry per release)
   `<img>` tags, since users hand-write those.
 - Logs go to `addon/logs/image_search_v3.log` (gitignored, excluded from the
   package) with three rotations.
+- **Requires Anki 26.05+** for background `QueryOp` support.
 
 ## Conventions
 
