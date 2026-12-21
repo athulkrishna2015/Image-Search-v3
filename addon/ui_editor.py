@@ -104,87 +104,211 @@ def _show_download_error(code: str):
         utils.report("Could not save image to media collection.")
 
 
+_BUSY_ATTR = "_imgsearchv3_search_in_progress"
+
+_IMAGE_SELECTION_MSG = (
+    "The current selection is an image (or other non-text), not text. "
+    "Select text to search for it, or use the arrow buttons to browse "
+    "the last searched query."
+)
+
+
+def _is_busy(editor):
+    return bool(getattr(editor, _BUSY_ATTR, False))
+
+
+def _set_busy(editor, value):
+    try:
+        setattr(editor, _BUSY_ATTR, value)
+    except Exception:
+        pass
+
+
+def _selected_text(editor):
+    web = getattr(editor, "web", None)
+    if not web:
+        return ""
+    try:
+        return web.selectedText() or ""
+    except Exception:
+        return ""
+
+
+def _has_selection(editor):
+    web = getattr(editor, "web", None)
+    fn = getattr(web, "hasSelection", None) if web else None
+    if fn is None:
+        return False
+    try:
+        return bool(fn())
+    except Exception:
+        return False
+
+
+def _usable_selection(editor):
+    sel = _selected_text(editor)
+    return sel if sel and _clean_for_compare(sel) else ""
+
+
+def _field_query(editor):
+    if not getattr(editor, "note", None):
+        return ""
+    try:
+        return utils.get_note_query(editor.note) or ""
+    except Exception:
+        return ""
+
+
+def _resolve_new_query(editor):
+    sel = _usable_selection(editor)
+    if sel:
+        return sel, None
+    if _has_selection(editor):
+        return None, _IMAGE_SELECTION_MSG
+    query = _field_query(editor)
+    if not query or not _clean_for_compare(query):
+        return None, "No text selected and no query field content found."
+    return query, None
+
+
+def _resolve_browse_or_new(editor, direction):
+    last = _get_last_query(editor)
+    if last:
+        return direction, last, None
+    return None, None, "No image search yet in this editor. Press the search button first."
+
+
+def _run_background(editor, fetch, on_done, on_failure, query):
+    try:
+        from aqt.operations import QueryOp
+    except Exception:
+        return False
+    if mw is None:
+        return False
+    label = _clean_for_compare(query)[:80] or "…"
+    utils.notify(f"Searching images for “{label}”…", period_ms=3000)
+    try:
+        (
+            QueryOp(parent=mw, op=lambda col: fetch(), success=on_done)
+            .failure(on_failure)
+            .without_collection()
+            .run_in_background()
+        )
+        return True
+    except Exception as exc:
+        log.warning("QueryOp unavailable (%r); running search in-process", exc)
+        return False
+
+
+def _start_image_operation(editor, mode, query):
+    if _is_busy(editor):
+        utils.notify("Image Search v3: a search is already in progress.")
+        return
+    note_id = getattr(editor.note, "id", None) if getattr(editor, "note", None) else None
+    is_new = _is_new_query(_get_last_query(editor), query) if mode == "new" else False
+    if mode == "new":
+        _set_last_query(editor, query)
+    log.info("image operation: mode=%s query=%r", mode, query)
+
+    def fetch():
+        if mode == "new":
+            url = search.getresultbyquery(query)
+        elif mode == "next":
+            url = search.getnextresultbyquery(query)
+            if url is None and not search.has_cached_results(query):
+                url = search.getresultbyquery(query)
+        else:
+            url = search.getprevresultbyquery(query)
+            if url is None and not search.has_cached_results(query):
+                url = search.getresultbyquery(query)
+        if not url:
+            return (None, None, None)
+        data, err = utils.download_image_bytes(url)
+        return (url, data, err)
+
+    def on_done(result):
+        _set_busy(editor, False)
+        url, data, err = result or (None, None, None)
+        current_id = getattr(editor.note, "id", None) if getattr(editor, "note", None) else None
+        if not getattr(editor, "note", None) or (
+            note_id is not None and current_id is not None and current_id != note_id
+        ):
+            utils.notify("Image Search v3: note changed while searching; image not inserted.")
+            return
+        if not url:
+            if mode == "new":
+                utils.report(
+                    f"No images found for the query (provider: {search.get_provider_label(query)})."
+                )
+            elif mode == "next":
+                utils.report("No next image available for this query.")
+            else:
+                utils.report("No previous image available for this query.")
+            return
+        idx = utils.get_note_image_field_index(editor.note)
+        if idx is None:
+            utils.report("No destination field found on this note type.")
+            return
+        if err or data is None:
+            _show_download_error(err or "unexpected")
+            return
+        img_filename, add_err = utils.add_bytes_to_library(editor, data, url)
+        if add_err or not img_filename:
+            _show_download_error(add_err or "unexpected")
+            return
+        utils.notify(f"Provider: {search.get_provider_label(query)}")
+        display_image(editor, img_filename, idx, is_new_search=is_new)
+
+    def on_failure(exc):
+        _set_busy(editor, False)
+        log.error("image operation failed: %r", exc)
+        utils.report("Image search failed unexpectedly. See the add-on log for details.")
+
+    _set_busy(editor, True)
+    if _run_background(editor, fetch, on_done, on_failure, query):
+        return
+    try:
+        on_done(fetch())
+    except Exception as exc:
+        on_failure(exc)
+
+
 def on_search(editor):
-    query = editor.web.selectedText() if editor.web else ""
-    if not query:
-        query = utils.get_note_query(editor.note)
-    if not query:
-        utils.report("No text selected and no query field content found.")
+    if _is_busy(editor):
+        utils.notify("Image Search v3: a search is already in progress.")
         return
-
-    is_new = _is_new_query(_get_last_query(editor), query)
-    _set_last_query(editor, query)
-    log.info("on_search: query=%r", query)
-    image_url = search.getresultbyquery(query)
-    provider_label = search.get_provider_label(query)
-    utils.notify(f"Provider: {provider_label}")
-    if not image_url:
-        log.info("on_search: no results for %r (provider=%s)", query, provider_label)
-        utils.report(f"No images found for the query (provider: {provider_label}).")
+    query, err = _resolve_new_query(editor)
+    if err:
+        utils.report(err)
         return
-
-    idx = utils.get_note_image_field_index(editor.note)
-    if idx is None:
-        utils.report("No destination field found on this note type.")
-        return
-
-    img_filename, err = utils.save_image_to_library(editor, image_url)
-    if err or not img_filename:
-        _show_download_error(err or "unexpected")
-        return
-
-    display_image(editor, img_filename, idx, is_new_search=is_new)
+    _start_image_operation(editor, "new", query)
 
 
 def on_previous(editor):
-    last = _get_last_query(editor)
-    if not last:
-        utils.report("No image search yet in this editor. Press the search button first.")
+    if _is_busy(editor):
+        utils.notify("Image Search v3: a search is already in progress.")
         return
-    log.debug("on_previous: query=%r", last)
-    url = search.getprevresultbyquery(last)
-    if not url:
-        utils.report("No previous image available for this query.")
+    mode, query, err = _resolve_browse_or_new(editor, "prev")
+    if err:
+        utils.report(err)
         return
-    idx = utils.get_note_image_field_index(editor.note)
-    if idx is None:
-        utils.report("No destination field found on this note type.")
-        return
-    img_filename, err = utils.save_image_to_library(editor, url)
-    if err or not img_filename:
-        _show_download_error(err or "unexpected")
-        return
-    display_image(editor, img_filename, idx)
+    _start_image_operation(editor, mode, query)
 
 
 def on_next(editor):
-    last = _get_last_query(editor)
-    if not last:
-        utils.report("No image search yet in this editor. Press the search button first.")
+    if _is_busy(editor):
+        utils.notify("Image Search v3: a search is already in progress.")
         return
-    log.debug("on_next: query=%r", last)
-    url = search.getnextresultbyquery(last)
-    if not url:
-        utils.report("No next image available for this query.")
+    mode, query, err = _resolve_browse_or_new(editor, "next")
+    if err:
+        utils.report(err)
         return
-    idx = utils.get_note_image_field_index(editor.note)
-    if idx is None:
-        utils.report("No destination field found on this note type.")
-        return
-    img_filename, err = utils.save_image_to_library(editor, url)
-    if err or not img_filename:
-        _show_download_error(err or "unexpected")
-        return
-    display_image(editor, img_filename, idx)
+    _start_image_operation(editor, mode, query)
+
 
 def add_editor_buttons(buttons, editor):
-    # Emoji toolbar labels (icon assets removed)
-    icon_search = ""
-    icon_prev = ""
-    icon_next = ""
-
     b_search = editor.addButton(
-        icon_search,
+        "",
         "imgsearch.search",
         lambda ed=editor: on_search(ed),
         "Search image",
@@ -193,7 +317,7 @@ def add_editor_buttons(buttons, editor):
     buttons.append(b_search)
 
     b_prev = editor.addButton(
-        icon_prev,
+        "",
         "imgsearch.prev",
         lambda ed=editor: on_previous(ed),
         "Previous image",
@@ -202,7 +326,7 @@ def add_editor_buttons(buttons, editor):
     buttons.append(b_prev)
 
     b_next = editor.addButton(
-        icon_next,
+        "",
         "imgsearch.next",
         lambda ed=editor: on_next(ed),
         "Next image",
@@ -218,7 +342,7 @@ def _install_context_menu_modern():
         editor = getattr(editor_webview, "editor", None)
         if editor is None:
             return
-        sel = editor.web.selectedText() if getattr(editor, "web", None) else ""
+        sel = _usable_selection(editor)
         label = "Search image for selection" if sel else "Search image"
         action = menu.addAction(label)
         action.triggered.connect(lambda: on_search(editor))
@@ -231,7 +355,7 @@ def _install_context_menu_legacy():
         editor = getattr(webview, "editor", None)
         if editor is None:
             return
-        sel = editor.web.selectedText() if getattr(editor, "web", None) else ""
+        sel = _usable_selection(editor)
         label = "Search image for selection" if sel else "Search image"
         action = menu.addAction(label)
         action.triggered.connect(lambda: on_search(editor))

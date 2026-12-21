@@ -342,6 +342,64 @@ def _safe_prefix(raw: str, default: str = "img_", max_len: int = 32) -> str:
     return cleaned + "_"
 
 
+def download_image_bytes(image_url: str):
+    """
+    Download image_url and return (bytes, error_code). Pure network work
+    with no UI or editor access, so it is safe to call from a background
+    thread. error_code is None on success, else 'offline', 'network', or
+    'unexpected'.
+    """
+    if not image_url:
+        return None, "network"
+    if not _network_available():
+        log.info("download_image_bytes: offline, skipping %s", image_url)
+        return None, "offline"
+
+    timeout_s, max_retries, backoff_base_s = get_net_settings()
+    log.debug(
+        "download_image_bytes: url=%s timeout=%.1fs retries=%d",
+        image_url, timeout_s, max_retries,
+    )
+    try:
+        return _download_bytes(
+            image_url,
+            timeout_s=timeout_s,
+            max_retries=max_retries,
+            backoff_base_s=backoff_base_s,
+        ), None
+    except (urllib.error.URLError, urllib.error.HTTPError, socket.timeout) as exc:
+        log.warning("download_image_bytes: network error url=%s err=%r", image_url, exc)
+        return None, "network"
+    except Exception as e:
+        log.error("download_image_bytes: unexpected url=%s err=%r", image_url, e)
+        return None, "unexpected"
+
+
+def _write_temp_and_add(editor, image_binary, prefix, suffix):
+    safe_prefix = _safe_prefix(prefix)
+    temp_path = None
+    i_file = None
+    try:
+        i_file, temp_path = mkstemp(prefix=safe_prefix, suffix=suffix)
+        try:
+            os.write(i_file, image_binary)
+        finally:
+            os.close(i_file)
+            i_file = None
+        result_filename = _add_file_safely(editor, temp_path)
+        log.info("saved image -> %s", result_filename)
+        return result_filename, None
+    except Exception as e:
+        log.error("writing image to library failed: %r", e)
+        return None, "unexpected"
+    finally:
+        if temp_path and os.path.exists(temp_path):
+            try:
+                os.unlink(temp_path)
+            except Exception:
+                pass
+
+
 def save_file_to_library(editor, image_url, prefix, suffix):
     """
     Download image_url to a temp file and add it to Anki media.
@@ -351,51 +409,12 @@ def save_file_to_library(editor, image_url, prefix, suffix):
     - 'network' (timeout/URLError/HTTPError)
     - 'unexpected' (any other exception)
     """
-    if not _network_available():
-        log.info("save_file_to_library: offline, skipping %s", image_url)
-        return None, "offline"
-
-    timeout_s, max_retries, backoff_base_s = get_net_settings()
-    safe_prefix = _safe_prefix(prefix)
-    log.debug(
-        "save_file_to_library: url=%s prefix=%s suffix=%s timeout=%.1fs retries=%d",
-        image_url, safe_prefix, suffix, timeout_s, max_retries,
-    )
-
-    temp_path = None
-    i_file = None
-    try:
-        i_file, temp_path = mkstemp(prefix=safe_prefix, suffix=suffix)
-        try:
-            image_binary = _download_bytes(
-                image_url,
-                timeout_s=timeout_s,
-                max_retries=max_retries,
-                backoff_base_s=backoff_base_s,
-            )
-            os.write(i_file, image_binary)
-        finally:
-            os.close(i_file)
-            i_file = None
-
-        result_filename = _add_file_safely(editor, temp_path)
-        log.info("save_file_to_library: saved url=%s -> %s", image_url, result_filename)
-        return result_filename, None
-
-    except (urllib.error.URLError, urllib.error.HTTPError, socket.timeout) as exc:
-        log.warning("save_file_to_library: network error url=%s err=%r", image_url, exc)
-        return None, "network"
-
-    except Exception as e:
-        log.error("save_file_to_library: unexpected url=%s err=%r", image_url, e)
-        report(f"Unexpected error while saving image\n\n{repr(e)}\n\n{image_url}")
-        return None, "unexpected"
-    finally:
-        if temp_path and os.path.exists(temp_path):
-            try:
-                os.unlink(temp_path)
-            except Exception:
-                pass
+    image_binary, err = download_image_bytes(image_url)
+    if err or image_binary is None:
+        if err == "unexpected":
+            report(f"Unexpected error while saving image\n\n{image_url}")
+        return None, err or "unexpected"
+    return _write_temp_and_add(editor, image_binary, prefix, suffix)
 
 
 def _add_file_safely(editor, temp_path):
@@ -411,6 +430,28 @@ def _add_file_safely(editor, temp_path):
         return add_file(temp_path)
 
 
+def _media_name_parts(image_url):
+    prefix = "img_"
+    if image_url and "id=" in image_url:
+        try:
+            prefix = image_url.split("id=", 1)[1].split("&", 1)[0] + "_"
+        except Exception:
+            pass
+    return prefix, _infer_suffix_from_url(image_url or "")
+
+
+def add_bytes_to_library(editor, image_binary, image_url):
+    """
+    Add already-downloaded bytes to Anki media. The media import itself is
+    quick local work, so this belongs on the main thread; the download
+    that produced image_binary should happen via download_image_bytes().
+    """
+    if image_binary is None:
+        return None, "network"
+    prefix, suffix = _media_name_parts(image_url)
+    return _write_temp_and_add(editor, image_binary, prefix, suffix)
+
+
 def save_image_to_library(editor, image_url):
     """
     Derive a stable filename prefix when possible and pick an extension from the URL.
@@ -419,14 +460,7 @@ def save_image_to_library(editor, image_url):
     if not image_url:
         return None, "network"
 
-    prefix = "img_"
-    if "id=" in image_url:
-        try:
-            prefix = image_url.split("id=", 1)[1].split("&", 1)[0] + "_"
-        except Exception:
-            pass
-
-    suffix = _infer_suffix_from_url(image_url)
+    prefix, suffix = _media_name_parts(image_url)
     return save_file_to_library(editor, image_url, prefix, suffix)
 
 

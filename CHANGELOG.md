@@ -11,6 +11,24 @@ Releases on GitHub: <https://github.com/athulkrishna2015/Image-Search-v3/release
 
 ---
 
+## [3.12.4] — 2026-12-21
+
+### Latest changes (summary)
+
+- **3.12.4 (2026-12-21)** — fixes **Anki freezing** while image search loads:
+  search and download now run in the background, keeping the UI responsive.
+  Also adds early bailout when searching with an image selected (no valid text)
+  instead of sending garbage queries through all providers.
+
+### Fixed
+- Search and image download now run in the background, preventing Anki UI freeze
+  during long provider chains (up to 60+ seconds with retries and fallbacks).
+- Empty/invalid queries (e.g., clicking search with an image selected) now fail
+  fast with a message instead of timing out all providers.
+
+### Changed
+- Minimum Anki version is now **26.05** (required for background QueryOp).
+
 ## [3.12.3] — 2026-10-16
 
 ### Latest changes (summary)

@@ -237,8 +237,20 @@ def get_provider_label(query: str) -> str:
     return PROVIDERS.get(q) or _provider_label_from_config()
 
 
+def has_cached_results(query: str) -> bool:
+    if not query:
+        return False
+    return _clean_query(query) in RESULTS
+
+
 def getresultbyquery(query: str) -> str | None:
+    if not query or not str(query).strip():
+        log.info("getresultbyquery: empty query, skipping provider search")
+        return None
     q = _clean_query(query)
+    if not q or not q.strip():
+        log.info("getresultbyquery: query has no text after stripping %r, skipping", query)
+        return None
     log.debug("getresultbyquery: query=%r", q)
     if q not in RESULTS or not RESULTS[q]:
         urls, label = _provider_results_and_label(q)
