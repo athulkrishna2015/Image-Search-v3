@@ -3,13 +3,22 @@
 All notable changes to **Image Search v3** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
-and this project follows [Semantic Versioning](https://semver.org/) in the form
-`3.<major>.<minor>` (the leading `3` is fixed and matches the Anki add-on's
-public package id `178037783`).
+and this project follows [Semantic Versioning](https://semver.org/)
+(the Anki add-on's public package id is `178037783`).
 
 Releases on GitHub: <https://github.com/athulkrishna2015/Image-Search-v3/releases>
 
 ---
+
+## [4.0.0] — 2026-12-31
+
+### Latest changes (summary)
+
+- **4.0.0 (2026-12-31)** — major-version roll-up of the 3.12.x line: clean
+  plain-text queries from cloze/MathJax cards, background search/download
+  with no Anki UI freeze, multi-search appends, dead-host download caps with
+  candidate skipping, duplicate-media reuse while browsing, and the full
+  code-review hardening pass. Requires Anki **26.05+**.
 
 ## [3.12.5] — 2026-12-31
 
@@ -347,7 +356,8 @@ Releases on GitHub: <https://github.com/athulkrishna2015/Image-Search-v3/release
 
 ---
 
-[Unreleased]: https://github.com/athulkrishna2015/Image-Search-v3/compare/v3.12.5...HEAD
+[Unreleased]: https://github.com/athulkrishna2015/Image-Search-v3/compare/v4.0.0...HEAD
+[4.0.0]: https://github.com/athulkrishna2015/Image-Search-v3/releases/tag/v4.0.0
 [3.12.5]: https://github.com/athulkrishna2015/Image-Search-v3/releases/tag/v3.12.5
 [3.12.4]: https://github.com/athulkrishna2015/Image-Search-v3/releases/tag/v3.12.4
 [3.12.2]: https://github.com/athulkrishna2015/Image-Search-v3/releases/tag/v3.12.2
