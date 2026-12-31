@@ -151,7 +151,7 @@ def _coerce_enum(value, mapping, default):
     return mapping.get(raw.lower(), default)
 
 
-def _build_payload(query: str) -> dict:
+def _build_payload(query: str, folder_id: Optional[str] = None) -> dict:
     """
     Build the JSON body for the text-to-image search query.
 
@@ -164,6 +164,9 @@ def _build_payload(query: str) -> dict:
         cfg = mw.addonManager.getConfig(__name__) or {}
     except Exception:
         cfg = {}
+    resolved_folder = (
+        folder_id if folder_id is not None else (cfg.get("yandex_folder_id") or "").strip()
+    )
     return {
         "query": {
             "search_type": _coerce_enum(
@@ -197,9 +200,10 @@ def _build_payload(query: str) -> dict:
             ),
         },
         "docs_on_page": "20",
-        "folder_id": _get_creds()[1],
+        "folder_id": resolved_folder,
         "user_agent": _USER_AGENT,
     }
+
 
 def get_yandex_official_images(query: str) -> list[str]:
     """
@@ -228,14 +232,13 @@ def get_yandex_official_images(query: str) -> list[str]:
         "Content-Type": "application/json",
         "Accept": "application/json",
     }
-    body = _build_payload(query)
+    body = _build_payload(query, folder_id=folder_id)
     log.debug(
         "yandex_official: request query=%r folder_id=%r timeout=%.1fs retries=%d",
         query, folder_id, timeout_s, max_retries,
     )
 
     response_json = None
-    last_exc = None
     for attempt in range(max_retries + 1):
         try:
             r = requests.post(
@@ -261,7 +264,6 @@ def get_yandex_official_images(query: str) -> list[str]:
             # Surface the server-side error body so users can
             # diagnose missing scope / wrong folder id / disabled
             # API without grepping the Anki console.
-            last_exc = exc
             body_text = ""
             status = getattr(getattr(exc, "response", None), "status_code", None)
             try:

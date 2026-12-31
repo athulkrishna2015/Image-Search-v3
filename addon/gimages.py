@@ -15,11 +15,16 @@ def _get_google_creds():
         cfg = {}
     return (cfg.get("google_api_key") or "").strip(), (cfg.get("google_cx") or "").strip()
 
+
 def getgimages(query: str):
     """
-    Returns a list of direct image URLs using Google Custom Search JSON API.
-    If credentials are missing or a request fails, returns [].
+    Returns a deduplicated list of direct image URLs using Google Custom Search JSON API.
+    If credentials are missing, query is empty, or a request fails, returns [].
     """
+    query = (query or "").strip()
+    if not query:
+        return []
+
     api_key, cx = _get_google_creds()
     if not api_key or not cx:
         log.info("gimages: missing credentials (have_key=%s, have_cx=%s); returning []", bool(api_key), bool(cx))
@@ -42,8 +47,21 @@ def getgimages(query: str):
             r = requests.get(base, params=params, timeout=timeout_s)
             r.raise_for_status()
             data = r.json()
+            if not isinstance(data, dict):
+                return []
             items = data.get("items") or []
-            urls = [it.get("link") for it in items if it.get("link")]
+            if not isinstance(items, list):
+                return []
+            urls = []
+            seen = set()
+            for it in items:
+                if not isinstance(it, dict):
+                    continue
+                link = it.get("link")
+                if isinstance(link, str) and link.strip() and link.strip() not in seen:
+                    clean_link = link.strip()
+                    seen.add(clean_link)
+                    urls.append(clean_link)
             log.info("gimages: ok query=%r count=%d", query, len(urls))
             return urls
         except requests.exceptions.Timeout:

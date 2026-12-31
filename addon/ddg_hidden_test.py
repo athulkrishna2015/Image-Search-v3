@@ -30,6 +30,8 @@ _HEADERS = {
     "Origin": "https://duckduckgo.com",
 }
 
+_VQD_RE = re.compile(r"""vqd=(?:['"]([^'"]+)['"]|([0-9A-Za-z_-]+))""")
+
 
 def _request_with_retry(url, params, timeout_s, max_retries, backoff_base_s):
     for attempt in range(max_retries + 1):
@@ -60,10 +62,10 @@ def _get_vqd(query: str, timeout_s: float, max_retries: int, backoff_base_s: flo
     if not resp:
         return None
 
-    match = re.search(r"vqd=['\"]?([^'\"\s]+)", resp.text)
+    match = _VQD_RE.search(resp.text)
     if not match:
         return None
-    return match.group(1)
+    return match.group(1) or match.group(2)
 
 
 def get_ddg_images(query: str) -> list[str]:
@@ -102,12 +104,15 @@ def get_ddg_images(query: str) -> list[str]:
         return []
 
     urls = []
+    seen = set()
     for item in results:
         if not isinstance(item, dict):
             continue
         url = item.get("image")
-        if url:
-            urls.append(url)
+        if isinstance(url, str) and url.strip() and url.strip() not in seen:
+            clean_url = url.strip()
+            seen.add(clean_url)
+            urls.append(clean_url)
     log.info("ddg: ok query=%r count=%d", query, len(urls))
     return urls
 

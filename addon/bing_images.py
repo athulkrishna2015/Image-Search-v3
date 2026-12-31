@@ -38,9 +38,10 @@ _HEADERS = {
 }
 
 # Each murl is wrapped as &quot;...&quot; in the rendered HTML; capture
-# the URL between the entities.
+# the full URL up to the closing &quot; so URLs with &amp; query params
+# are preserved rather than dropped.
 _MURL_RE = re.compile(
-    r'&quot;murl&quot;:&quot;(https?://[^&]+?)&quot;'
+    r'&quot;murl&quot;:&quot;(https?://(?:(?!&quot;).)+?)&quot;'
 )
 
 
@@ -61,20 +62,25 @@ def get_bing_images(query: str) -> list[str]:
     log.debug("bing_images: request query=%r timeout=%.1fs retries=%d",
               query, timeout_s, max_retries)
 
-    last_exc = None
+    r = None
     for attempt in range(max_retries + 1):
         try:
             r = requests.get(url, headers=_HEADERS, timeout=timeout_s)
             r.raise_for_status()
             break
         except Exception as exc:
-            last_exc = exc
+            status = getattr(getattr(exc, "response", None), "status_code", None)
             log.warning("bing_images: attempt %d/%d failed: %r",
                         attempt, max_retries, exc)
+            if status in (400, 401, 403, 404):
+                return []
             if attempt < max_retries:
                 time.sleep(backoff_base_s * (2 ** attempt))
                 continue
             return []
+
+    if r is None:
+        return []
 
     try:
         text = r.text

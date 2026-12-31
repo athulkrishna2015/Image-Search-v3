@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import html
+import math
 import os
 import re
 import socket
@@ -15,11 +16,18 @@ from tempfile import mkstemp
 from aqt import mw
 
 from .logger import log
+from .text_clean import strip_anki_formatting
 
 CURRENT_DIR = dirname(abspath(realpath(__file__)))
 
 _NET_CHECK_HOSTS = ("yandex.ru", "google.com", "1.1.1.1")
 _NET_CHECK_TIMEOUT_S = 1.0
+
+# Cap single image download size to avoid exhausting memory on unexpected responses.
+_MAX_IMAGE_BYTES = 25 * 1024 * 1024
+
+# Permanent HTTP client errors where retrying the same request is pointless.
+_NON_RETRYABLE_HTTP_CODES = frozenset({400, 401, 403, 404, 410, 451})
 
 # Default HTTP headers for image downloads to avoid 403/blocks from many hosts
 _UA = (
@@ -31,7 +39,7 @@ _DEFAULT_REFERER = "https://www.google.com"
 _ACCEPT_IMG = "image/avif,image/webp,image/*,*/*;q=0.8"
 
 # Throttle for one-shot warning dialogs so we don't spam the user.
-_WARNED_KEYS: set[tuple[str, str]] = set()
+_WARNED_KEYS: set[tuple[str, ...]] = set()
 
 # Default network settings shared across providers and the download path.
 _NET_DEFAULTS = {
@@ -44,9 +52,13 @@ _NET_DEFAULTS = {
 def safe_float(value, default, minimum=None, maximum=None):
     try:
         parsed = float(value)
+        if not math.isfinite(parsed):
+            raise ValueError("non-finite float")
     except (TypeError, ValueError):
         try:
             parsed = float(default)
+            if not math.isfinite(parsed):
+                parsed = 0.0
         except (TypeError, ValueError):
             parsed = 0.0
     if minimum is not None:
@@ -153,8 +165,12 @@ def notify(text: str, period_ms: int = 2500):
 
 def get_note_query(note):
     """
-    Return the text to search for this note, using per‑notetype config first,
-    then global config, with Cloze‑aware and case‑insensitive matching.
+    Return the text to search for this note, using per-notetype config first,
+    then global config, with Cloze-aware and case-insensitive matching.
+
+    When multiple query fields are configured, all non-empty resolved fields
+    are combined (joined by a single space) in configured order so empty or
+    media-only fields do not shadow later query fields.
     """
     field_names = mw.col.models.fieldNames(note.model())
     config = get_config() or {}
@@ -182,26 +198,40 @@ def get_note_query(note):
         if key in field_lookup:
             return field_lookup[key]
         # Cloze-friendly remaps:
-        # - 'Front' preference → 'Text' field on Cloze note types
+        # - 'Front' preference -> 'Text' field on Cloze note types
         if key == "front" and "text" in field_lookup:
             return field_lookup["text"]
-        # (Optional) map generic 'Back' → 'Back Extra' if it exists on the model
+        # (Optional) map generic 'Back' -> 'Back Extra' if it exists on the model
         if key == "back" and "back extra" in field_lookup:
             return field_lookup["back extra"]
         return None
 
-    # 2) Try configured fields in order
-    tried = []
+    # 2) Try configured fields in order and combine non-empty values
+    resolved_indices: list[int] = []
+    seen_indices: set[int] = set()
     for cand in (query_fields or []):
-        tried.append(cand)
         actual = resolve_candidate(cand)
         if actual is not None:
-            return note.fields[field_names.index(actual)]
+            idx = field_names.index(actual)
+            if idx not in seen_indices:
+                seen_indices.add(idx)
+                resolved_indices.append(idx)
+
+    if resolved_indices:
+        parts = []
+        for idx in resolved_indices:
+            if idx < len(note.fields):
+                raw_val = note.fields[idx]
+                if strip_anki_formatting(raw_val):
+                    parts.append(raw_val)
+        return " ".join(parts)
 
     # 3) Heuristic defaults before warning:
     # Prefer "Text" automatically if available (common on Cloze)
     if "text" in field_lookup:
-        return note.fields[field_names.index(field_lookup["text"])]
+        idx = field_names.index(field_lookup["text"])
+        if idx < len(note.fields):
+            return note.fields[idx]
 
     # 4) If config specified fields but none matched, warn once, then fall back
     if query_fields:
@@ -215,7 +245,7 @@ def get_note_query(note):
         )
 
     # 5) Final fallback: first field or empty string
-    if field_names:
+    if field_names and note.fields:
         return note.fields[0]
     return ""
 
@@ -238,6 +268,16 @@ def get_note_image_field_index(note):
             log.debug("get_note_image_field_index: nt=%s field=%s idx=%s", nt_id, image_field, idx)
             return idx
         except ValueError:
+            # Case-insensitive fallback before warning.
+            lower_target = str(image_field).strip().lower()
+            for idx, fn in enumerate(field_names):
+                if fn.strip().lower() == lower_target:
+                    log.debug(
+                        "get_note_image_field_index: case-insensitive match nt=%s field=%s->%s idx=%s",
+                        nt_id, image_field, fn, idx,
+                    )
+                    return idx
+
             log.warning("get_note_image_field_index: configured field %r not in %s", image_field, field_names)
             if field_names:
                 report(
@@ -262,22 +302,18 @@ def get_note_image_field_index(note):
 
 
 def _network_available() -> bool:
-    original_timeout = socket.getdefaulttimeout()
-    try:
-        socket.setdefaulttimeout(_NET_CHECK_TIMEOUT_S)
-        for host in _NET_CHECK_HOSTS:
-            try:
-                socket.gethostbyname(host)
-                return True
-            except Exception:
-                continue
-        log.warning("network_available: all probe hosts failed: %s", _NET_CHECK_HOSTS)
-        return False
-    finally:
+    """
+    Quick per-socket reachability probe without mutating process-global
+    socket.setdefaulttimeout (safe to call from background threads).
+    """
+    for host in _NET_CHECK_HOSTS:
         try:
-            socket.setdefaulttimeout(original_timeout)
+            with socket.create_connection((host, 443), timeout=_NET_CHECK_TIMEOUT_S):
+                return True
         except Exception:
-            pass
+            continue
+    log.warning("network_available: all probe hosts failed: %s", _NET_CHECK_HOSTS)
+    return False
 
 
 def _infer_suffix_from_url(url: str) -> str:
@@ -285,7 +321,7 @@ def _infer_suffix_from_url(url: str) -> str:
         from urllib.parse import urlparse
 
         path = urlparse(url).path.lower()
-        for ext in (".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp"):
+        for ext in (".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".svg", ".avif"):
             if path.endswith(ext):
                 return ext
     except Exception:
@@ -293,10 +329,47 @@ def _infer_suffix_from_url(url: str) -> str:
     return ".jpg"
 
 
+def _infer_suffix_from_bytes(image_binary: bytes) -> str | None:
+    """Sniff image file extension from magic bytes when available."""
+    if not image_binary or len(image_binary) < 4:
+        return None
+    if image_binary.startswith(b"\x89PNG\r\n\x1a\n"):
+        return ".png"
+    if image_binary.startswith(b"\xff\xd8\xff"):
+        return ".jpg"
+    if image_binary.startswith((b"GIF87a", b"GIF89a")):
+        return ".gif"
+    if len(image_binary) >= 12 and image_binary[:4] == b"RIFF" and image_binary[8:12] == b"WEBP":
+        return ".webp"
+    if image_binary.startswith(b"BM"):
+        return ".bmp"
+    if len(image_binary) >= 12 and image_binary[4:8] == b"ftyp" and b"avif" in image_binary[8:16]:
+        return ".avif"
+    head = image_binary[:256].lstrip().lower()
+    if head.startswith(b"<svg") or (head.startswith(b"<?xml") and b"<svg" in head):
+        return ".svg"
+    return None
+
+
+def _looks_like_non_image_payload(data: bytes, content_type: str = "") -> bool:
+    """Reject HTML/text/JSON error pages returned with HTTP 200."""
+    ct = (content_type or "").split(";", 1)[0].strip().lower()
+    if ct and (
+        ct.startswith("text/")
+        or ct in ("application/json", "application/xhtml+xml", "application/javascript")
+    ):
+        return True
+    head = data[:256].lstrip().lower()
+    if head.startswith((b"<!doctype html", b"<html", b"<head", b"<body")):
+        return True
+    return False
+
+
 def _download_bytes(image_url: str, timeout_s: float = 10.0, max_retries: int = 5, backoff_base_s: float = 0.75) -> bytes:
     """
     Download bytes from image_url using a browser-like header set to avoid 403/blocks.
-    Retries on transient network errors with exponential backoff.
+    Retries on transient network/5xx/429 errors with exponential backoff, and fails
+    fast on permanent 4xx errors or non-image (e.g. HTML) responses.
     """
     req = urllib.request.Request(
         image_url,
@@ -312,10 +385,41 @@ def _download_bytes(image_url: str, timeout_s: float = 10.0, max_retries: int = 
     for attempt in range(max_retries + 1):
         try:
             with urllib.request.urlopen(req, timeout=timeout_s) as response:
-                data = response.read()
+                content_type = ""
+                try:
+                    headers = getattr(response, "headers", None)
+                    if headers is not None:
+                        content_type = headers.get("Content-Type") or ""
+                except Exception:
+                    content_type = ""
+
+                data = response.read(_MAX_IMAGE_BYTES + 1)
+                if not data:
+                    raise urllib.error.URLError("empty image response")
+                if len(data) > _MAX_IMAGE_BYTES:
+                    raise urllib.error.URLError(
+                        f"image exceeds maximum allowed size ({_MAX_IMAGE_BYTES} bytes)"
+                    )
+                if _looks_like_non_image_payload(data, content_type):
+                    raise urllib.error.URLError(
+                        f"non-image response (content-type={content_type!r})"
+                    )
                 log.debug("_download_bytes: ok url=%s bytes=%s attempt=%s", image_url, len(data), attempt)
                 return data
-        except (urllib.error.URLError, socket.timeout) as exc:
+        except urllib.error.HTTPError as exc:
+            last_exc = exc
+            code = getattr(exc, "code", None)
+            log.warning(
+                "_download_bytes: HTTP %s url=%s attempt=%s/%s err=%r",
+                code, image_url, attempt, max_retries, exc,
+            )
+            if code in _NON_RETRYABLE_HTTP_CODES:
+                raise
+            if attempt < max_retries:
+                time.sleep(backoff_base_s * (2 ** attempt))
+                continue
+            raise
+        except (urllib.error.URLError, socket.timeout, TimeoutError) as exc:
             last_exc = exc
             log.warning(
                 "_download_bytes: transient failure url=%s attempt=%s/%s err=%r",
@@ -356,18 +460,21 @@ def download_image_bytes(image_url: str):
         return None, "offline"
 
     timeout_s, max_retries, backoff_base_s = get_net_settings()
+    # Cap per-image download retries so a single dead/hung image host does not
+    # stall the editor for ~80s when other candidate URLs are available.
+    img_retries = min(max_retries, 1)
     log.debug(
         "download_image_bytes: url=%s timeout=%.1fs retries=%d",
-        image_url, timeout_s, max_retries,
+        image_url, timeout_s, img_retries,
     )
     try:
         return _download_bytes(
             image_url,
             timeout_s=timeout_s,
-            max_retries=max_retries,
+            max_retries=img_retries,
             backoff_base_s=backoff_base_s,
         ), None
-    except (urllib.error.URLError, urllib.error.HTTPError, socket.timeout) as exc:
+    except (urllib.error.URLError, urllib.error.HTTPError, socket.timeout, TimeoutError) as exc:
         log.warning("download_image_bytes: network error url=%s err=%r", image_url, exc)
         return None, "network"
     except Exception as e:
@@ -377,10 +484,12 @@ def download_image_bytes(image_url: str):
 
 def _write_temp_and_add(editor, image_binary, prefix, suffix):
     safe_prefix = _safe_prefix(prefix)
+    detected_suffix = _infer_suffix_from_bytes(image_binary)
+    final_suffix = detected_suffix or suffix or ".jpg"
     temp_path = None
     i_file = None
     try:
-        i_file, temp_path = mkstemp(prefix=safe_prefix, suffix=suffix)
+        i_file, temp_path = mkstemp(prefix=safe_prefix, suffix=final_suffix)
         try:
             os.write(i_file, image_binary)
         finally:

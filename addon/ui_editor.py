@@ -1,11 +1,13 @@
 # ui_editor.py
 
 import re
+import threading
 from aqt import mw
 from anki.hooks import addHook
 from . import utils
 from . import search
 from .logger import log
+from .text_clean import strip_anki_formatting
 
 try:
     from aqt import gui_hooks
@@ -16,26 +18,74 @@ _HOOKS_INSTALLED = False
 _MW_HOOK_FLAG = "_imgsearchv3_editor_hooks_installed"
 _LAST_Q_ATTR = "_imgsearchv3_last_query"
 
+# Small LRU mapping downloaded image URL -> Anki media filename so cycling
+# Prev/Next across already-fetched images is instant and avoids duplicate files.
+_MEDIA_BY_URL: dict[str, str] = {}
+_MEDIA_CACHE_LOCK = threading.Lock()
+_MAX_CACHED_MEDIA_URLS = 100
+_MAX_CANDIDATE_ATTEMPTS = 4
+
+
+def _cached_media_for_url(url: str) -> str | None:
+    with _MEDIA_CACHE_LOCK:
+        fname = _MEDIA_BY_URL.get(url)
+        if not fname:
+            return None
+        _MEDIA_BY_URL[url] = _MEDIA_BY_URL.pop(url)
+        return fname
+
+
+def _remember_media_for_url(url: str, fname: str) -> None:
+    if not url or not fname:
+        return
+    with _MEDIA_CACHE_LOCK:
+        _MEDIA_BY_URL[url] = fname
+        while len(_MEDIA_BY_URL) > _MAX_CACHED_MEDIA_URLS:
+            _MEDIA_BY_URL.pop(next(iter(_MEDIA_BY_URL)), None)
+
+
+def _note_identity(note):
+    if note is None:
+        return None
+    return (getattr(note, "id", None), id(note))
+
 
 def _get_last_query(editor):
-    return getattr(editor, _LAST_Q_ATTR, None)
+    entry = getattr(editor, _LAST_Q_ATTR, None)
+    if entry is None:
+        return None
+    # Backwards compatibility if a plain string was stored directly.
+    if isinstance(entry, str):
+        return entry
+    if isinstance(entry, tuple) and len(entry) == 2:
+        saved_ident, saved_query = entry
+        current_ident = _note_identity(getattr(editor, "note", None))
+        if saved_ident is not None and current_ident is not None and saved_ident != current_ident:
+            return None
+        return saved_query
+    return None
 
 
-def _set_last_query(editor, q):
+def _set_last_query(editor, q, note=None):
     try:
-        setattr(editor, _LAST_Q_ATTR, q)
+        target_note = note if note is not None else getattr(editor, "note", None)
+        setattr(editor, _LAST_Q_ATTR, (_note_identity(target_note), q))
     except Exception:
         pass
 
 
-def _clean_for_compare(q):
+def _clean_display_query(q):
     if not q:
         return ""
     try:
         from anki.utils import strip_html_media
-        return strip_html_media(q).strip().lower()
     except Exception:
-        return str(q).strip().lower()
+        strip_html_media = None
+    return strip_anki_formatting(q, html_stripper=strip_html_media)
+
+
+def _clean_for_compare(q):
+    return _clean_display_query(q).lower()
 
 
 def _is_new_query(last, current):
@@ -45,7 +95,7 @@ def _is_new_query(last, current):
 
 
 def _replace_last_imgsearch_tag(html: str, new_img_tag: str):
-    pattern = r'(<img[^>]*\bclass="[^"]*\bimgsearch\b[^"]*"[^>]*>)'
+    pattern = r"""(<img[^>]*\bclass=(?:"[^"]*\bimgsearch\b[^"]*"|'[^']*\bimgsearch\b[^']*')[^>]*>)"""
     matches = list(re.finditer(pattern, html, flags=re.IGNORECASE))
     if not matches:
         return None
@@ -55,7 +105,7 @@ def _replace_last_imgsearch_tag(html: str, new_img_tag: str):
 
 def display_image(editor, img_filename, image_dest_field_index, is_new_search=False):
     img_tag = utils.image_tag(img_filename)
-    config = utils.get_config()
+    config = utils.get_config() or {}
     nt_id = str(editor.note.model()["id"])
     nt_configs = config.get("configs_by_notetype_id", {})
     nt_config = nt_configs.get(nt_id, {})
@@ -93,6 +143,14 @@ def display_image(editor, img_filename, image_dest_field_index, is_new_search=Fa
         editor.note.fields[image_dest_field_index] = new_value
     if full_reload:
         editor.loadNote()
+    else:
+        # Refresh the webview DOM while preserving editor focus so the swapped
+        # image is immediately visible and not reverted on field blur.
+        keep_focus = getattr(editor, "loadNoteKeepingFocus", None)
+        if callable(keep_focus):
+            keep_focus()
+        else:
+            editor.loadNote()
 
 
 def _show_download_error(code: str):
@@ -185,7 +243,7 @@ def _run_background(editor, fetch, on_done, on_failure, query):
         return False
     if mw is None:
         return False
-    label = _clean_for_compare(query)[:80] or "…"
+    label = _clean_display_query(query)[:80] or "…"
     utils.notify(f"Searching images for “{label}”…", period_ms=3000)
     try:
         (
@@ -204,10 +262,22 @@ def _start_image_operation(editor, mode, query):
     if _is_busy(editor):
         utils.notify("Image Search v3: a search is already in progress.")
         return
-    note_id = getattr(editor.note, "id", None) if getattr(editor, "note", None) else None
+
+    # Avoid re-downloading and duplicating the same media file when already at
+    # the first or last cached result.
+    if mode in ("next", "prev") and search.has_cached_results(query):
+        idx, total = search.get_result_position(query)
+        if total > 0:
+            if mode == "next" and idx >= total - 1:
+                utils.notify(f"Already at the last image ({total}/{total}).")
+                return
+            if mode == "prev" and idx <= 0:
+                utils.notify(f"Already at the first image (1/{total}).")
+                return
+
+    start_note = getattr(editor, "note", None)
+    note_id = getattr(start_note, "id", None) if start_note is not None else None
     is_new = _is_new_query(_get_last_query(editor), query) if mode == "new" else False
-    if mode == "new":
-        _set_last_query(editor, query)
     log.info("image operation: mode=%s query=%r", mode, query)
 
     def fetch():
@@ -222,15 +292,44 @@ def _start_image_operation(editor, mode, query):
             if url is None and not search.has_cached_results(query):
                 url = search.getresultbyquery(query)
         if not url:
-            return (None, None, None)
-        data, err = utils.download_image_bytes(url)
-        return (url, data, err)
+            return (None, None, None, None)
+
+        tried_urls = set()
+        last_err = None
+        for _ in range(_MAX_CANDIDATE_ATTEMPTS):
+            if not url or url in tried_urls:
+                break
+            tried_urls.add(url)
+            cached_fname = _cached_media_for_url(url)
+            if cached_fname:
+                log.debug("media cache hit: url=%s -> %s", url, cached_fname)
+                return (url, None, None, cached_fname)
+            data, err = utils.download_image_bytes(url)
+            if err is None and data is not None:
+                return (url, data, None, None)
+            last_err = err
+            if err == "offline":
+                return (url, None, err, None)
+            # Dead/hung/404 host: automatically advance to another candidate URL.
+            if mode == "prev":
+                next_url = search.getprevresultbyquery(query)
+            else:
+                next_url = search.getnextresultbyquery(query)
+            if not next_url or next_url in tried_urls:
+                break
+            log.info("skipping failed image url=%s err=%s; trying next candidate", url, err)
+            url = next_url
+
+        return (url, None, last_err or "network", None)
 
     def on_done(result):
         _set_busy(editor, False)
-        url, data, err = result or (None, None, None)
-        current_id = getattr(editor.note, "id", None) if getattr(editor, "note", None) else None
-        if not getattr(editor, "note", None) or (
+        url, data, err, cached_fname = result or (None, None, None, None)
+        current_note = getattr(editor, "note", None)
+        current_id = getattr(current_note, "id", None) if current_note is not None else None
+        if current_note is None or (
+            start_note is not None and current_note is not start_note
+        ) or (
             note_id is not None and current_id is not None and current_id != note_id
         ):
             utils.notify("Image Search v3: note changed while searching; image not inserted.")
@@ -249,13 +348,19 @@ def _start_image_operation(editor, mode, query):
         if idx is None:
             utils.report("No destination field found on this note type.")
             return
-        if err or data is None:
-            _show_download_error(err or "unexpected")
-            return
-        img_filename, add_err = utils.add_bytes_to_library(editor, data, url)
-        if add_err or not img_filename:
-            _show_download_error(add_err or "unexpected")
-            return
+        if cached_fname:
+            img_filename = cached_fname
+        else:
+            if err or data is None:
+                _show_download_error(err or "unexpected")
+                return
+            img_filename, add_err = utils.add_bytes_to_library(editor, data, url)
+            if add_err or not img_filename:
+                _show_download_error(add_err or "unexpected")
+                return
+            _remember_media_for_url(url, img_filename)
+        if mode == "new":
+            _set_last_query(editor, query, note=current_note)
         utils.notify(f"Provider: {search.get_provider_label(query)}")
         display_image(editor, img_filename, idx, is_new_search=is_new)
 
@@ -337,15 +442,23 @@ def add_editor_buttons(buttons, editor):
     return buttons
 
 
+def _context_menu_label(editor) -> str:
+    sel = _usable_selection(editor)
+    if not sel:
+        return "Search image"
+    cleaned = _clean_display_query(sel)
+    if len(cleaned) > 40:
+        cleaned = cleaned[:39].rstrip() + "…"
+    return f"Search image for: '{cleaned}'"
+
+
 def _install_context_menu_modern():
     def on_ctx_menu(editor_webview, menu):
         editor = getattr(editor_webview, "editor", None)
         if editor is None:
             return
-        sel = _usable_selection(editor)
-        label = "Search image for selection" if sel else "Search image"
-        action = menu.addAction(label)
-        action.triggered.connect(lambda: on_search(editor))
+        action = menu.addAction(_context_menu_label(editor))
+        action.triggered.connect(lambda _checked=False, ed=editor: on_search(ed))
 
     gui_hooks.editor_will_show_context_menu.append(on_ctx_menu)
 
@@ -355,10 +468,8 @@ def _install_context_menu_legacy():
         editor = getattr(webview, "editor", None)
         if editor is None:
             return
-        sel = _usable_selection(editor)
-        label = "Search image for selection" if sel else "Search image"
-        action = menu.addAction(label)
-        action.triggered.connect(lambda: on_search(editor))
+        action = menu.addAction(_context_menu_label(editor))
+        action.triggered.connect(lambda _checked=False, ed=editor: on_search(ed))
 
     addHook("EditorWebView.contextMenuEvent", on_ctx_menu_legacy)
 

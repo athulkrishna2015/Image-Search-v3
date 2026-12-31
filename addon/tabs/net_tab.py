@@ -209,15 +209,27 @@ class NetworkTab(TabPage):
 
         outer.addStretch()
 
-        # Enable/disable Google fields based on selected provider.
+        # Enable/disable credential fields based on primary and checked fallbacks.
         self.provider_combo.currentIndexChanged.connect(self._refresh_google_enabled)
+        self.fallback_list.itemChanged.connect(self._refresh_google_enabled)
         self._refresh_google_enabled()
+
+    def _checked_fallbacks(self) -> set[str]:
+        checked: set[str] = set()
+        for i in range(self.fallback_list.count()):
+            item = self.fallback_list.item(i)
+            if item is not None and item.checkState() == Qt.CheckState.Checked:
+                key = item.data(Qt.ItemDataRole.UserRole)
+                if isinstance(key, str):
+                    checked.add(key)
+        return checked
 
     def _refresh_google_enabled(self, *_):
         provider = self.provider_combo.currentData()
-        use_google = provider == "google"
-        use_brave = provider == "brave"
-        use_yandex_official = provider == "yandex_official"
+        active = {provider} | self._checked_fallbacks()
+        use_google = "google" in active
+        use_brave = "brave" in active
+        use_yandex_official = "yandex_official" in active
         self.yandex_official_key_edit.setEnabled(use_yandex_official)
         self.yandex_official_folder_edit.setEnabled(use_yandex_official)
         self.brave_key_edit.setEnabled(use_brave)

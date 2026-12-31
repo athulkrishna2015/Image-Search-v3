@@ -64,6 +64,10 @@ class LogsTab(TabPage):
         self._last_mtime = None  # mtime of the log file at last refresh
         self._last_size = -1
         self._live = True        # live-update toggle
+        initial_level = (self.config.get("log_level") or log.get_level()).lower()
+        self._non_verbose_level = (
+            initial_level if initial_level not in ("all", "debug") else "info"
+        )
 
         # ==== Top: every control in a compact, fixed-height row ====
         # Row 1: file path (single line, read-only)
@@ -250,6 +254,8 @@ class LogsTab(TabPage):
         log.set_level(value)
         self.config["log_level"] = value
         is_verbose = value in ("all", "debug")
+        if not is_verbose:
+            self._non_verbose_level = value
         if self.debug_chk.isChecked() != is_verbose:
             self.debug_chk.blockSignals(True)
             self.debug_chk.setChecked(is_verbose)
@@ -260,11 +266,16 @@ class LogsTab(TabPage):
 
     def _on_debug_toggled(self, checked: bool):
         if checked:
+            cur = (self.config.get("log_level") or "info").lower()
+            if cur not in ("all", "debug"):
+                self._non_verbose_level = cur
             target = "all"
         else:
-            target = (self.config.get("log_level") or "info")
+            cur = (self.config.get("log_level") or "info").lower()
+            target = self._non_verbose_level if cur in ("all", "debug") else cur
         log.set_level(target)
-        self.config[_DEBUG_KEY] = checked
+        self.config["log_level"] = target
+        self.config[_DEBUG_KEY] = bool(checked)
         for i in range(self.level_combo.count()):
             if self.level_combo.itemData(i) == target:
                 self.level_combo.blockSignals(True)
@@ -453,4 +464,4 @@ class LogsTab(TabPage):
                 self, "Could not export", f"{path}\n\n{exc}"
             )
             return
-        self.path_label.setText(path)
+        self._show_findings(f"Exported log to: {path}")

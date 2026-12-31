@@ -172,7 +172,7 @@ class SettingsDialog(QDialog, SupportTabMixin):
         except Exception as exc:
             log.error("Settings save failed: %r", exc)
             self.status_label.setText("Could not save settings.")
-            return
+            return False
 
         # Invalidate the in-memory search cache so the next search
         # picks up the new provider / fields instead of serving stale
@@ -180,10 +180,11 @@ class SettingsDialog(QDialog, SupportTabMixin):
         from . import search as _search
         _search.clear_cache()
         log.info("settings saved; search cache cleared")
+        return True
 
     def _save_and_close(self):
-        self._save_only()
-        self._hide()
+        if self._save_only():
+            self._hide()
 
     def _on_cancel(self):
         # Discard unsaved changes for the per-note-type tab (the only

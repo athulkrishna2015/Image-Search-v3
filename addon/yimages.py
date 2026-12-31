@@ -1,9 +1,9 @@
+import html
 import re
 import json
 import time
 import requests
 import urllib.parse
-from aqt import mw
 
 from .logger import log
 from .utils import get_net_settings
@@ -28,11 +28,16 @@ headers = {
 def make_yimages_url(query: str) -> str:
     return BASE_URL + urllib.parse.quote_plus(query)
 
+
 def get_yimages_response(query: str):
     """
     Returns parsed JSON dict on success, or None on any error.
     Never shows UI notifications; callers decide how/when to notify.
     """
+    query = (query or "").strip()
+    if not query:
+        return None
+
     timeout_s, max_retries, backoff_base_s = get_net_settings()
     url = make_yimages_url(query)
     log.debug("yimages: request query=%r timeout=%.1fs retries=%d", query, timeout_s, max_retries)
@@ -60,13 +65,15 @@ def get_yimages_response(query: str):
 
     return None
 
+
 def parse_yimages_response(response):
     """
-    Returns a list of image URLs on success, or an empty list if
+    Returns a deduplicated list of image URLs on success, or an empty list if
     response is invalid, empty, or cannot be parsed.
     Never shows UI notifications; callers decide how/when to notify.
     """
     result = []
+    seen = set()
     if not isinstance(response, dict):
         return result
 
@@ -76,6 +83,8 @@ def parse_yimages_response(response):
             return result
 
         block = blocks[0]
+        if not isinstance(block, dict):
+            return result
         html_str = block.get("html") or ""
         if not html_str or "data-bem" not in html_str or "serp-item" not in html_str:
             return result
@@ -83,38 +92,43 @@ def parse_yimages_response(response):
         return result
 
     # Extract URLs from inline JSON in data-bem attributes.
-    # Yandex has used both ' and " as attribute delimiters; accept both.
+    # Yandex has used both ' and " as attribute delimiters, sometimes with
+    # HTML-escaped quotes (&quot;).
     pattern = re.compile(r"""data-bem=(['"])(\{.*?serp-item.*?\})\1""", re.DOTALL)
     for m in pattern.finditer(html_str):
-        raw = m.group(2)
-        # Normalize single-quoted JSON to double-quoted for json.loads.
-        if raw.startswith("'") and raw.endswith("'"):
-            raw = '"' + raw[1:-1].replace('"', '\\"') + '"'
+        raw = html.unescape(m.group(2))
         try:
             item_json = json.loads(raw)
         except Exception:
+            continue
+        if not isinstance(item_json, dict):
             continue
         # The captured snippet is wrapped as {"serp-item":{...}}. The
         # actual image fields (thumb, href, ...) live inside the nested
         # "serp-item" object. Fall back to the outer dict for older
         # Yandex payloads where the snippet might be a flat object.
         nested = item_json.get("serp-item")
-        if isinstance(nested, dict):
-            inner = nested
-        elif isinstance(item_json, dict):
-            inner = item_json
-        else:
+        inner = nested if isinstance(nested, dict) else item_json
+        thumb = inner.get("thumb")
+        if not isinstance(thumb, dict):
             continue
-        thumb = inner.get("thumb") or {}
         url = thumb.get("url")
-        if not url:
+        if not isinstance(url, str) or not url.strip():
             continue
+        url = url.strip()
         image_url = "https:" + url if url.startswith("//") else url
+        if image_url in seen:
+            continue
+        seen.add(image_url)
         result.append(image_url)
 
     return result
 
+
 def get_yimages(query: str):
+    query = (query or "").strip()
+    if not query:
+        return []
     response = get_yimages_response(query)
     urls = parse_yimages_response(response)
     log.debug("yimages: parsed query=%r urls=%d", query, len(urls))

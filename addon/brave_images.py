@@ -71,6 +71,7 @@ def get_brave_images(query: str) -> list[str]:
         query, timeout_s, max_retries,
     )
 
+    data = None
     for attempt in range(max_retries + 1):
         try:
             r = requests.get(
@@ -120,11 +121,15 @@ def parse_brave_response(data) -> list[str]:
         url: str | None = None
         props = item.get("properties")
         if isinstance(props, dict):
-            url = props.get("url")
+            raw = props.get("url")
+            if isinstance(raw, str) and raw.strip():
+                url = raw.strip()
         if not url:
             thumb = item.get("thumbnail")
             if isinstance(thumb, dict):
-                url = thumb.get("src")
+                raw = thumb.get("src")
+                if isinstance(raw, str) and raw.strip():
+                    url = raw.strip()
         if not url or url in seen:
             continue
         seen.add(url)

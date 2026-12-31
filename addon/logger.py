@@ -74,6 +74,13 @@ class _AddonLogger:
             datefmt="%Y-%m-%dT%H:%M:%S",
         )
         handler.setFormatter(fmt)
+        for existing in list(self._logger.handlers):
+            if isinstance(existing, logging.handlers.RotatingFileHandler):
+                try:
+                    self._logger.removeHandler(existing)
+                    existing.close()
+                except Exception:
+                    pass
         self._logger.addHandler(handler)
         self._handler = handler
 
@@ -140,7 +147,17 @@ class _AddonLogger:
     def clear(self) -> bool:
         if not os.path.exists(LOG_FILE):
             return True
+        handler = self._handler
+        if handler is not None:
+            handler.acquire()
         try:
+            if handler is not None and getattr(handler, "stream", None) is not None:
+                try:
+                    handler.flush()
+                    handler.stream.close()
+                    handler.stream = None
+                except Exception:
+                    pass
             with open(LOG_FILE, "w", encoding="utf-8"):
                 pass
             for i in range(_DEFAULT_BACKUP_COUNT):
@@ -154,6 +171,9 @@ class _AddonLogger:
         except Exception as exc:
             self.error("Failed to clear log file: %r", exc)
             return False
+        finally:
+            if handler is not None:
+                handler.release()
 
     # ---- Log health scan used by the "Check log file" button ----
     def check_log_file(self, max_bytes: int = 256 * 1024) -> dict:
@@ -268,6 +288,9 @@ _LOG_PATTERNS = (
     ("ConnectionError", r"ConnectionError|Connection refused|Connection reset"),
     ("Timeout", r"Timeout|timed out|read timeout"),
     ("yimages giving up", r"yimages: giving up"),
+    ("yandex_official giving up", r"yandex_official: giving up"),
+    ("bing_images failed", r"bing_images: attempt .* failed"),
+    ("brave_images giving up", r"brave_images: giving up"),
     ("gimages giving up", r"gimages: giving up"),
     ("ddg giving up", r"ddg: (giving up|no vqd)"),
     ("Disk full", r"No space left on device"),

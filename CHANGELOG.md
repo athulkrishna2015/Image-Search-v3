@@ -11,6 +11,37 @@ Releases on GitHub: <https://github.com/athulkrishna2015/Image-Search-v3/release
 
 ---
 
+## [3.12.5] — 2026-12-31
+
+### Latest changes (summary)
+
+- **3.12.5 (2026-12-31)** — searches from cloze/MathJax cards now query with
+  clean plain text instead of raw `{{c1::...}}` / `\(...\)` markup, dead image
+  hosts no longer stall the search for over a minute, and browsing back and
+  forth no longer creates duplicate media files.
+
+### Added
+- Dedicated Anki-formatting sanitizer (`addon/text_clean.py`) used for search
+  queries, cache keys, and editor display: strips cloze deletions (standard,
+  hinted, nested, partial), MathJax/LaTeX spans (with subscript simplification,
+  e.g. `\(AB_3E_2\)` → `AB3E2`), HTML/style/script, `[sound:...]`, template
+  tags, and CJK furigana brackets.
+
+### Fixed
+- Per-image download retries capped and broken/timed-out candidates skipped
+  automatically (up to 4) instead of freezing on a dead host or failing the
+  whole search.
+- Next/Prev browsing reuses already-saved media (LRU URL cache) instead of
+  re-downloading duplicates; SVG/AVIF and magic-byte sniffing give downloaded
+  images the right file extension.
+- Thread-safe result/provider caches, empty-cache and fallback-chain edge
+  cases, multi-field query extraction, fail-fast permanent HTTP 4xx, 25 MiB
+  download cap, and rejection of empty/HTML error responses.
+- Editor note-switch/Add-dialog safety, in-place image replacement keeping
+  focus, settings/logs tab persistence bugs, logger cleanup, and provider
+  parser fixes (Bing `&amp;` URLs, Yandex entity unescaping, DDG `vqd`
+  token, empty-query guards and URL deduplication across providers).
+
 ## [3.12.4] — 2026-12-21
 
 ### Latest changes (summary)
@@ -316,7 +347,9 @@ Releases on GitHub: <https://github.com/athulkrishna2015/Image-Search-v3/release
 
 ---
 
-[Unreleased]: https://github.com/athulkrishna2015/Image-Search-v3/compare/v3.12.2...HEAD
+[Unreleased]: https://github.com/athulkrishna2015/Image-Search-v3/compare/v3.12.5...HEAD
+[3.12.5]: https://github.com/athulkrishna2015/Image-Search-v3/releases/tag/v3.12.5
+[3.12.4]: https://github.com/athulkrishna2015/Image-Search-v3/releases/tag/v3.12.4
 [3.12.2]: https://github.com/athulkrishna2015/Image-Search-v3/releases/tag/v3.12.2
 [3.12.3]: https://github.com/athulkrishna2015/Image-Search-v3/releases/tag/v3.12.3
 [3.12.1]: https://github.com/athulkrishna2015/Image-Search-v3/releases/tag/v3.12.1

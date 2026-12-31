@@ -118,7 +118,12 @@ class SupportTabMixin:
                     clipboard.setText(addr)
                     btn.setText("Copied!")
                     from aqt.qt import QTimer
-                    QTimer.singleShot(2000, lambda: btn.setText("Copy"))
+                    def _reset_btn(b=btn):
+                        try:
+                            b.setText("Copy")
+                        except RuntimeError:
+                            pass
+                    QTimer.singleShot(2000, _reset_btn)
             
             copy_btn.clicked.connect(on_copy)
             
@@ -136,7 +141,7 @@ class SupportTabMixin:
         return self.support_tab
     def load_supporter_state(self):
         try:
-            meta = mw.addonManager.addonMeta(ADDON_PACKAGE)
+            meta = mw.addonManager.addonMeta(ADDON_PACKAGE) or {}
         except Exception:
             meta = {}
         self.supporter_check.blockSignals(True)
